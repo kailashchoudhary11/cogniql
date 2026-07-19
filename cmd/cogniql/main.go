@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strings"
 
 	"charm.land/bubbles/v2/spinner"
 	"charm.land/bubbles/v2/textinput"
@@ -88,12 +89,14 @@ func ConnectToDB(db DBDetails) func() tea.Msg {
 }
 
 type model struct {
-	database int
-	cursor   int
-	dsnInput textinput.Model
-	screen   Screen
-	db       DBDetails
-	spinner  spinner.Model
+	database           int
+	cursor             int
+	dsnInput           textinput.Model
+	queryInput         textinput.Model
+	screen             Screen
+	db                 DBDetails
+	spinner            spinner.Model
+	explorerScreenText string
 }
 
 func InitModel() model {
@@ -104,14 +107,21 @@ func InitModel() model {
 	ti.CharLimit = 156
 	ti.SetWidth(20)
 
+	qi := textinput.New()
+	qi.SetVirtualCursor(false)
+	qi.Focus()
+	qi.CharLimit = 500
+	qi.SetWidth(100)
+
 	s := spinner.New()
 	s.Spinner = spinner.Dot
 	s.Style = lipgloss.NewStyle().Foreground(lipgloss.Color("205"))
 	return model{
-		database: 0,
-		screen:   DBSelection,
-		dsnInput: ti,
-		spinner:  s,
+		database:   0,
+		screen:     DBSelection,
+		dsnInput:   ti,
+		spinner:    s,
+		queryInput: qi,
 	}
 }
 
@@ -166,12 +176,35 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case connMsg:
 			m.db.conn = msg.conn
 			m.screen = Explorer
+			m.explorerScreenText = fmt.Sprintf("You are successfully connected to %v database\n", m.db.dbtype.String())
 		case errMsg:
 			m.screen = Explorer
+			m.explorerScreenText = fmt.Sprintf("Error connecting to %v database", m.db.dbtype.String())
 		default:
 			var spinnerCmd tea.Cmd
 			m.spinner, spinnerCmd = m.spinner.Update(msg)
 			return m, spinnerCmd
+		}
+	case Explorer:
+		switch msg := msg.(type) {
+		case tea.KeyPressMsg:
+			switch msg.String() {
+			case "enter":
+				if strings.Contains(m.queryInput.Value(), ";") {
+					return m, tea.Batch(QueryExecutor(m.db.conn, m.queryInput.Value()))
+				}
+			default:
+				var cmd tea.Cmd
+				m.queryInput, cmd = m.queryInput.Update(msg)
+				return m, cmd
+			}
+		case QueryExcMsg:
+			if msg.err != nil {
+				m.explorerScreenText += fmt.Sprintf("%v\n\n", msg.err)
+			} else {
+				m.explorerScreenText += fmt.Sprintf("%v\n\n%v\n", strings.Join(msg.cols, "|"), strings.Join(msg.rows, "\n"))
+				m.queryInput.Reset()
+			}
 		}
 	}
 	return m, nil
@@ -205,14 +238,78 @@ func (m model) View() tea.View {
 	case CONNECTING:
 		return tea.NewView(fmt.Sprintf("%v Connecting\n", m.spinner.View()))
 	case Explorer:
-		explorerMsg := fmt.Sprintf("You're successfully connected to the %s database!", m.db.dbtype)
-		return tea.NewView(explorerMsg)
+		var c *tea.Cursor
+		if !m.queryInput.VirtualCursor() {
+			c = m.queryInput.Cursor()
+			c.Y += lipgloss.Height(m.explorerScreenText)
+		}
+		explorerScreen := lipgloss.JoinVertical(lipgloss.Top, m.explorerScreenText, m.queryInput.View())
+		view := tea.NewView(explorerScreen)
+		view.Cursor = c
+		return view
 	}
 	return tea.NewView("Something went wrong, please restart")
 }
 
-func main() {
+type QueryExcMsg struct {
+	rows []string
+	cols []string
+	err  error
+}
 
+func QueryExecutor(dbConn *sql.DB, query string) func() tea.Msg {
+	return func() tea.Msg {
+		rowStrings := []string{}
+		rows, err := dbConn.Query(query)
+		if err != nil {
+			return QueryExcMsg{
+				rows: rowStrings,
+				err:  err,
+			}
+		}
+		cols, err := rows.Columns()
+		if err != nil {
+			return QueryExcMsg{
+				rows: rowStrings,
+				err:  err,
+			}
+		}
+		values := make([]any, len(cols))
+		valuePtrs := make([]any, len(cols))
+		for i := range values {
+			valuePtrs[i] = &values[i]
+		}
+		for rows.Next() {
+			err := rows.Scan(valuePtrs...)
+			if err != nil {
+				return QueryExcMsg{
+					rows: rowStrings,
+					err:  err,
+				}
+			}
+			colValues := []string{}
+			for _, v := range values {
+				switch val := v.(type) {
+
+				case nil:
+					colValues = append(colValues, "NULL")
+				case []byte:
+					colValues = append(colValues, fmt.Sprintf("%v", string(val)))
+				default:
+					colValues = append(colValues, fmt.Sprintf("%v", val))
+				}
+			}
+			rowStrings = append(rowStrings, strings.Join(colValues, "|"))
+		}
+		return QueryExcMsg{
+			rows: rowStrings,
+			cols: cols,
+			err:  nil,
+		}
+	}
+}
+
+func main() {
 	f, err := tea.LogToFile("debug.log", "debug")
 	if err != nil {
 		panic(err)
