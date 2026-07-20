@@ -37,15 +37,16 @@ func (d DatabaseType) String() string {
 	}
 }
 
-var SupportedDatabases = []DatabaseType{Postgres, SQLite, MySQL}
+var SupportedDatabases = []DatabaseType{Postgres, SQLite}
 
 type Screen int
 
 const (
 	DBSelection Screen = iota
 	DSNTaker
-	CONNECTING
+	Connecting
 	Explorer
+	Executing
 )
 
 type DBDetails struct {
@@ -90,7 +91,6 @@ func ConnectToDB(db DBDetails) func() tea.Msg {
 
 type model struct {
 	database           int
-	cursor             int
 	dsnInput           textinput.Model
 	queryInput         textinput.Model
 	screen             Screen
@@ -99,13 +99,18 @@ type model struct {
 	explorerScreenText string
 }
 
+var DBPlaceholders = map[DatabaseType]string{
+	SQLite:   "./db-file-name",
+	Postgres: "postgresql://user:password@localhost:5432/mydatabase?sslmode=require",
+}
+
 func InitModel() model {
 	ti := textinput.New()
 	ti.Placeholder = "Database dsn"
 	ti.SetVirtualCursor(false)
 	ti.Focus()
-	ti.CharLimit = 156
-	ti.SetWidth(20)
+	ti.CharLimit = 500
+	ti.SetWidth(100)
 
 	qi := textinput.New()
 	qi.SetVirtualCursor(false)
@@ -155,6 +160,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "space", "enter":
 				m.screen = DSNTaker
 				m.db.dbtype = SupportedDatabases[m.database]
+				m.dsnInput.Placeholder = DBPlaceholders[m.db.dbtype]
 				return m, textinput.Blink
 			}
 		}
@@ -163,7 +169,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case tea.KeyPressMsg:
 			switch msg.String() {
 			case "enter":
-				m.screen = CONNECTING
+				m.screen = Connecting
 				m.db.dsn = m.dsnInput.Value()
 				return m, tea.Batch(ConnectToDB(m.db), m.spinner.Tick)
 			}
@@ -171,16 +177,15 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		var cmd tea.Cmd
 		m.dsnInput, cmd = m.dsnInput.Update(msg)
 		return m, cmd
-	case CONNECTING:
+	case Connecting:
 		switch msg := msg.(type) {
 		case connMsg:
 			m.db.conn = msg.conn
 			m.screen = Explorer
-			m.explorerScreenText = fmt.Sprintf("You are successfully connected to %v database\n", m.db.dbtype.String())
 		case errMsg:
 			m.screen = Explorer
 			m.explorerScreenText = fmt.Sprintf("Error connecting to %v database", m.db.dbtype.String())
-		default:
+		case spinner.TickMsg:
 			var spinnerCmd tea.Cmd
 			m.spinner, spinnerCmd = m.spinner.Update(msg)
 			return m, spinnerCmd
@@ -191,13 +196,17 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			switch msg.String() {
 			case "enter":
 				if strings.Contains(m.queryInput.Value(), ";") {
-					return m, tea.Batch(QueryExecutor(m.db.conn, m.queryInput.Value()))
+					m.screen = Executing
+					return m, tea.Batch(QueryExecutor(m.db.conn, m.queryInput.Value()), m.spinner.Tick)
 				}
 			default:
 				var cmd tea.Cmd
 				m.queryInput, cmd = m.queryInput.Update(msg)
 				return m, cmd
 			}
+		}
+	case Executing:
+		switch msg := msg.(type) {
 		case QueryExcMsg:
 			if msg.err != nil {
 				m.explorerScreenText += fmt.Sprintf("%v\n\n", msg.err)
@@ -205,7 +214,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.explorerScreenText += fmt.Sprintf("%v\n\n%v\n", strings.Join(msg.cols, "|"), strings.Join(msg.rows, "\n"))
 				m.queryInput.Reset()
 			}
+			m.screen = Explorer
+		case spinner.TickMsg:
+			var cmd tea.Cmd
+			m.spinner, cmd = m.spinner.Update(msg)
+			return m, cmd
 		}
+
 	}
 	return m, nil
 }
@@ -235,7 +250,7 @@ func (m model) View() tea.View {
 		view := tea.NewView(dsnTakerScreen)
 		view.Cursor = c
 		return view
-	case CONNECTING:
+	case Connecting:
 		return tea.NewView(fmt.Sprintf("%v Connecting\n", m.spinner.View()))
 	case Explorer:
 		var c *tea.Cursor
@@ -247,6 +262,9 @@ func (m model) View() tea.View {
 		view := tea.NewView(explorerScreen)
 		view.Cursor = c
 		return view
+	case Executing:
+		return tea.NewView(fmt.Sprintf("%v Executing\n", m.spinner.View()))
+
 	}
 	return tea.NewView("Something went wrong, please restart")
 }
@@ -267,6 +285,7 @@ func QueryExecutor(dbConn *sql.DB, query string) func() tea.Msg {
 				err:  err,
 			}
 		}
+		defer rows.Close()
 		cols, err := rows.Columns()
 		if err != nil {
 			return QueryExcMsg{
@@ -321,5 +340,4 @@ func main() {
 		fmt.Printf("Oops, there was an error")
 		os.Exit(1)
 	}
-
 }
